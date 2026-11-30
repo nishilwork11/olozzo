@@ -19,6 +19,7 @@ export const PERMISSIONS = {
   "audit:view": "Read the audit log",
   "cj:manage": "Connect CJdropshipping, browse and import its products",
   "bigbuy:manage": "Connect BigBuy, browse and import its products",
+  "eprolo:manage": "Connect EPROLO, browse and import its products",
   "store:manage": "Edit own store settings, theme and shipping",
   "catalog:import": "Browse the supplier catalog and import products",
   "store_products:manage": "Edit prices and visibility of own store products",

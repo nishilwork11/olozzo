@@ -315,6 +315,12 @@ model SupplierOrder {
   bigBuyPaymentStatus String? // whether the BigBuy order has been funded from the prepaid balance
   bigBuyWarehouse     Int? // BigBuy may split one request across warehouses; records which one shipped this slice
 
+  // EPROLO fulfilment link (only set when this slice is fulfilled by the EPROLO virtual supplier).
+  // Same nullable/additive pattern as the CJ fields above. See src/lib/eprolo/.
+  eproloOrderId       String? @unique // EPROLO order id; the unique index is the duplicate-push guard
+  eproloOrderStatus   String? // EPROLO's order status (raw)
+  eproloPaymentStatus String? // whether the EPROLO order has been funded (never charged automatically)
+
   items OrderItem[]
 }
 
@@ -481,6 +487,74 @@ model BigBuyProduct {
   @@index([syncStatus])
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// EPROLO integration (see src/lib/eprolo/). EPROLO is modelled as another
+// "virtual supplier", exactly like CJ above. Everything here is
+// additive — it never changes how manual or CJ suppliers work.
+//
+// NOTE: EPROLO publishes no public API documentation (access is granted per
+// account by a support agent). Every module in src/lib/eprolo/ is complete
+// EXCEPT src/lib/eprolo/api.ts, which holds the five wire-format calls and is
+// deliberately unimplemented until that document is available. The integration
+// stays inert until then — see docs/EPROLO_Integration_Plan.md.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The single EPROLO connection (one row, id = "default"). Credentials live only in
+// env (EPROLO_API_KEY); this row holds the admin-facing status and, if EPROLO turns
+// out to issue tokens rather than accept a static key, the cached token.
+model EproloAccount {
+  id           String    @id @default("default")
+  accessToken  String? // only used if EPROLO issues tokens (unknown until the API doc arrives)
+  tokenExpires DateTime?
+  status       String    @default("DISCONNECTED") // CONNECTED | ERROR | DISCONNECTED
+  lastError    String?
+  lastCheckAt  DateTime?
+  updatedAt    DateTime  @default(now()) @updatedAt
+}
+
+// Cached snapshot of an EPROLO catalogue product. The admin browse/search/import read
+// this table, never the live API, so importing is fast and cannot hit a rate limit.
+// Filled by syncEproloCatalogPage() — whichever way EPROLO exposes its catalogue
+// (search, bulk feed or paged crawl), the snapshot is the same.
+model EproloCatalogItem {
+  id            String   @id @default(cuid())
+  epId          String   @unique // EPROLO product id
+  epSku         String   @unique // EPROLO product SKU
+  name          String   @default("")
+  description   String   @default("") // plain text, already stripped of HTML
+  costCents     Int      @default(0) // supplier cost in EUR cents (converted at snapshot time)
+  image         String? // cover image URL
+  images        String   @default("[]") // JSON array of image URLs
+  category      String? // EPROLO category label/id this item was pulled under
+  stock         Int      @default(0) // total available units across variants
+  weightGrams   Int      @default(500)
+  active        Boolean  @default(true)
+  hasVariations Boolean  @default(false)
+  raw           Json? // normalised EproloSourceProduct payload, read on import
+  lastSeenAt    DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([category])
+  @@index([active])
+}
+
+// Maps one imported Olozzo Product to its EPROLO source product. @unique on both sides
+// prevents importing the same EPROLO product twice.
+model EproloProduct {
+  id           String    @id @default(cuid())
+  productId    String    @unique // -> Product.id (not a relation: keeps Product model untouched)
+  epId         String    @unique // EPROLO product id
+  epSku        String    @unique // EPROLO product SKU
+  category     String? // category the product was imported under
+  lastSyncedAt DateTime?
+  syncStatus   String    @default("OK") // OK | STOCK_OUT | REMOVED | ERROR
+  raw          Json? // last EPROLO payload, for debugging
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([syncStatus])
+}
+
 // Maps one Olozzo ProductVariant to its BigBuy variation (for stock sync and order line items).
 // cjVariant's analogue — bbSku is the per-variation reference sent as order `reference`.
 model BigBuyVariant {
@@ -495,6 +569,52 @@ model BigBuySyncLog {
   id        String   @id @default(cuid())
   kind      String // auth | catalog-sync | import | order-check | order-push | track-sync
   refId     String? // productId / supplierOrderId / bigbuy order id
+  level     String // INFO | WARN | ERROR
+  message   String
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([kind, createdAt])
+  @@index([level, createdAt])
+}
+
+// Maps one Olozzo ProductVariant to its EPROLO variant (for stock sync and order line items).
+// epSku is the per-variant reference sent with an EPROLO order line.
+model EproloVariant {
+  id          String @id @default(cuid())
+  variantId   String @unique // -> ProductVariant.id
+  epVariantId String // EPROLO variant id
+  epSku       String // EPROLO variant SKU — used as the order line reference
+
+  @@index([epSku])
+}
+
+// Persistent progress of the EPROLO catalogue crawl (one singleton row, id = "default").
+// EPROLO's catalogue endpoint only takes a page number, so a full crawl is many pages.
+// This row lets an interrupted crawl RESUME from the next unprocessed page instead of
+// restarting at 1. Progress is written after EACH successfully processed page, so a
+// server restart, timeout or closed browser never loses more than the page in flight,
+// and a FAILED page never advances the cursor.
+model EproloImportProgress {
+  id             String    @id @default("default")
+  status         String    @default("IDLE") // IDLE | RUNNING | PAUSED | COMPLETED | FAILED
+  lastPage       Int       @default(0) // last page SUCCESSFULLY processed (0 = none yet)
+  nextPage       Int       @default(1) // next page to fetch on resume
+  totalPages     Int? // only if EPROLO ever exposes a total (it does not today)
+  pagesProcessed Int       @default(0) // cumulative successful pages across all sessions
+  itemsCached    Int       @default(0) // cumulative catalogue rows written across all sessions
+  lastError      String? // last failure message, cleared on the next success
+  startedAt      DateTime? // when the current/last crawl run began
+  lastRunAt      DateTime? // heartbeat: updated on every processed page (stale-lock detection)
+  completedAt    DateTime? // when the end of the catalogue was reached
+  updatedAt      DateTime  @default(now()) @updatedAt
+}
+
+// Audit of every EPROLO API operation (mirrors CjSyncLog / BigBuySyncLog / PaymentLog).
+model EproloSyncLog {
+  id        String   @id @default(cuid())
+  kind      String // auth | catalog-sync | import | order-push | track-sync
+  refId     String? // productId / supplierOrderId / eprolo order id
   level     String // INFO | WARN | ERROR
   message   String
   data      Json?
