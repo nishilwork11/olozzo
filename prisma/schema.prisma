@@ -176,9 +176,9 @@ model Order {
   postalCode      String
   country         String
   status          String    @default("PENDING") // PENDING | PROCESSING | SHIPPED | DELIVERED | CANCELLED | REFUNDED
-  paymentStatus   String    @default("UNPAID") // UNPAID | PAID | FAILED | REFUNDED
+  paymentStatus   String    @default("UNPAID") // UNPAID | PENDING (delayed method submitted) | PAID | FAILED | REFUNDED
   paymentProvider String // stripe | mollie | demo
-  paymentRef      String?
+  paymentRef      String? // Stripe Checkout Session id (cs_…) or Mollie payment id (tr_…)
   currency        String    @default("EUR")
   subtotal        Int // items total incl. VAT, before discount
   discountCode    String?
@@ -193,9 +193,73 @@ model Order {
   updatedAt       DateTime  @updatedAt
   paidAt          DateTime?
 
+  // Payment lifecycle (see src/lib/orders.ts and src/lib/payments/)
+  checkoutKey          String? // browser-generated id of one checkout attempt: retries reuse the same order
+  accessTokenHash      String? // SHA-256 of the guest's order-page token (the token itself is only in their link)
+  stockReserved        Boolean   @default(false) // holds stock while the payment is open or processing
+  paymentExpiresAt     DateTime? // when the payment page expires and the stock hold lapses
+  paymentIntentId      String?   @unique // Stripe PaymentIntent (pi_…), maps refund and dispute events
+  paymentFailureReason String? // why the payment failed, expired or needs review
+  refundedAt           DateTime?
+
   items        OrderItem[]
   fulfillments SupplierOrder[]
   returns      ReturnRequest[]
+
+  @@index([checkoutKey])
+  @@index([paymentStatus, createdAt])
+}
+
+// Stripe webhook events already processed (Stripe can deliver the same event more than once)
+model StripeEvent {
+  id        String   @id // evt_…
+  type      String
+  orderId   String?
+  summary   String?
+  createdAt DateTime @default(now())
+
+  @@index([orderId])
+}
+
+// Every step of a payment and every answer from the provider: checkout started, payment page closed, card declined,
+// bank payment failed, webhook rejected or failed, refund refused… Written for failures too, so an order that was
+// not paid can always be traced back to why. Shown in admin → Payments → Payment log and on each order.
+model PaymentLog {
+  id        String   @id @default(cuid())
+  orderId   String?
+  provider  String // stripe | mollie | demo
+  level     String // INFO | WARN | ERROR
+  event     String // e.g. checkout.started, payment.declined, webhook.invalid_signature (see src/lib/payments/log.ts)
+  message   String
+  ref       String? // provider object it is about: cs_…, pi_…, evt_…, re_…, tr_…
+  data      Json? // selected fields of the provider's response or error (no card details, no addresses)
+  createdAt DateTime @default(now())
+
+  @@index([orderId, createdAt])
+  @@index([level, createdAt])
+}
+
+// Every email the platform sends: order confirmations, shipping, refunds, returns, and alerts to suppliers, merchants
+// and admins (see src/lib/email/). The unique key sends each email once, however often the step behind it runs
+// (webhook retries, the customer's return page, the cron). Failed emails are retried by /api/cron/payments.
+model EmailLog {
+  id         String    @id @default(cuid())
+  key        String    @unique // e.g. order-confirmation:<orderId>, parcel-shipped:<supplierOrderId>:<tracking number>
+  kind       String // one of EMAIL_KINDS (src/lib/email/templates.ts)
+  orderId    String?
+  to         String // comma-separated
+  subject    String
+  status     String    @default("QUEUED") // QUEUED | SENDING | SENT | FAILED | SKIPPED (email not set up)
+  attempts   Int       @default(0)
+  providerId String? // the provider's message id
+  error      String?
+  payload    Json? // { from, to, replyTo, html, text }: kept for retries and the admin preview, cleared after 90 days
+  sentAt     DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([orderId, createdAt])
+  @@index([status, createdAt])
 }
 
 model OrderItem {
@@ -237,6 +301,25 @@ model SupplierOrder {
   deliveredAt    DateTime?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
+
+  // CJdropshipping fulfilment link (only set when this slice is fulfilled by the CJ virtual supplier).
+  // All nullable/additive: manual suppliers are unaffected. See src/lib/cj/.
+  cjOrderId       String? @unique // CJ order id returned by createOrderV2
+  cjOrderStatus   String? // CJ's order status (raw)
+  cjPaymentStatus String? // whether the CJ order has been paid from the CJ wallet
+
+  // BigBuy fulfilment link (only set when this slice is fulfilled by the BigBuy virtual supplier).
+  // Same nullable/additive pattern as the CJ fields above. See src/lib/bigbuy/.
+  bigBuyOrderId       String? @unique // BigBuy order id returned by /rest/order/create/multishipping
+  bigBuyOrderStatus   String? // BigBuy's order status (raw)
+  bigBuyPaymentStatus String? // whether the BigBuy order has been funded from the prepaid balance
+  bigBuyWarehouse     Int? // BigBuy may split one request across warehouses; records which one shipped this slice
+
+  // EPROLO fulfilment link (only set when this slice is fulfilled by the EPROLO virtual supplier).
+  // Same nullable/additive pattern as the CJ fields above. See src/lib/eprolo/.
+  eproloOrderId       String? @unique // EPROLO order id; the unique index is the duplicate-push guard
+  eproloOrderStatus   String? // EPROLO's order status (raw)
+  eproloPaymentStatus String? // whether the EPROLO order has been funded (never charged automatically)
 
   items OrderItem[]
 }
@@ -280,4 +363,263 @@ model AuditLog {
   entityId  String?
   details   String?
   createdAt DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CJdropshipping integration (see src/lib/cj/). CJ is modelled as one "virtual
+// supplier"; these tables hold the connection, the CJ⇄Olozzo id mapping and logs.
+// Everything here is additive — it never changes how manual suppliers work.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The single CJ connection (one row, id = "default"). The API key itself stays in
+// env (CJ_API_KEY); only the cached access/refresh tokens and status live here.
+model CjAccount {
+  id           String    @id @default("default")
+  accessToken  String?
+  refreshToken String?
+  tokenExpires DateTime?
+  status       String    @default("DISCONNECTED") // CONNECTED | ERROR | DISCONNECTED
+  lastError    String?
+  lastCheckAt  DateTime?
+  updatedAt    DateTime  @default(now()) @updatedAt
+}
+
+// Maps one imported Olozzo Product to its CJ source product. @unique on both sides
+// prevents importing the same CJ product twice.
+model CjProduct {
+  id           String    @id @default(cuid())
+  productId    String    @unique // -> Product.id (not a relation: keeps Product model untouched)
+  cjPid        String    @unique // CJ product id
+  cjSku        String
+  lastSyncedAt DateTime?
+  syncStatus   String    @default("OK") // OK | STOCK_OUT | REMOVED | ERROR
+  raw          Json? // last CJ detail payload, for debugging
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([syncStatus])
+}
+
+// Maps one Olozzo ProductVariant to its CJ variant (for stock sync and order line items).
+model CjVariant {
+  id           String @id @default(cuid())
+  variantId    String @unique // -> ProductVariant.id
+  cjVid        String // CJ variant id (vid)
+  cjVariantSku String
+}
+
+// Audit of every CJ API operation (mirrors the PaymentLog pattern).
+model CjSyncLog {
+  id        String   @id @default(cuid())
+  kind      String // auth | catalog-sync | import | order-push | track-sync
+  refId     String? // productId / supplierOrderId / cj order id
+  level     String // INFO | WARN | ERROR
+  message   String
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([kind, createdAt])
+  @@index([level, createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BigBuy integration (see src/lib/bigbuy/). BigBuy is modelled as a second "virtual
+// supplier", exactly like CJ above. Everything here is additive — it never changes
+// how manual suppliers or the CJ supplier work.
+//
+// Differences from CJ: BigBuy authenticates with a static Bearer API key (no token
+// exchange, so no token columns), and its prices are already EUR + net (ex-VAT).
+// Its catalogue is served in bulk per first-level taxonomy with no search endpoint,
+// so we cache a snapshot (BigBuyCatalogItem) that the admin browse/import reads.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The single BigBuy connection (one row, id = "default"). The API key lives only in
+// env (BIGBUY_API_KEY); this row just holds the admin-facing connection status.
+model BigBuyAccount {
+  id          String    @id @default("default")
+  status      String    @default("DISCONNECTED") // CONNECTED | ERROR | DISCONNECTED
+  lastError   String?
+  lastCheckAt DateTime?
+  updatedAt   DateTime  @default(now()) @updatedAt
+}
+
+// Cached snapshot of a BigBuy catalogue product, refreshed per-taxonomy by the cron.
+// The admin browse/search/import read this table (BigBuy has no live search endpoint),
+// so importing never needs a live API call. `raw` holds the merged payload used on import.
+model BigBuyCatalogItem {
+  id             String   @id @default(cuid())
+  bbId           Int      @unique // BigBuy product id
+  bbSku          String   @unique // BigBuy product reference (SKU) — used as order `reference`
+  name           String   @default("")
+  description    String   @default("") // plain text, already stripped of HTML
+  costCents      Int      @default(0) // wholesalePrice (net EUR) → cents
+  taxRate        Float    @default(0) // BigBuy taxRate for the product
+  image          String? // cover image URL
+  images         String   @default("[]") // JSON array of image URLs
+  parentTaxonomy Int? // first-level taxonomy this item was pulled under
+  stock          Int      @default(0) // total available units across handling-day bands
+  weightGrams    Int      @default(500)
+  active         Boolean  @default(true)
+  condition      String   @default("NEW")
+  hasVariations  Boolean  @default(false)
+  raw            Json? // merged core+info+images+variations payload, for import
+  lastSeenAt     DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([parentTaxonomy])
+  @@index([active])
+}
+
+// Maps one imported Olozzo Product to its BigBuy source product. @unique on both sides
+// prevents importing the same BigBuy product twice.
+model BigBuyProduct {
+  id             String    @id @default(cuid())
+  productId      String    @unique // -> Product.id (not a relation: keeps Product model untouched)
+  bbId           Int       @unique // BigBuy product id
+  bbSku          String    @unique // BigBuy product reference (SKU)
+  parentTaxonomy Int? // taxonomy the product belongs to (so stock sync knows which dump to pull)
+  lastSyncedAt   DateTime?
+  syncStatus     String    @default("OK") // OK | STOCK_OUT | REMOVED | ERROR
+  raw            Json? // last BigBuy payload, for debugging
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([syncStatus])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EPROLO integration (see src/lib/eprolo/). EPROLO is modelled as another
+// "virtual supplier", exactly like CJ above. Everything here is
+// additive — it never changes how manual or CJ suppliers work.
+//
+// NOTE: EPROLO publishes no public API documentation (access is granted per
+// account by a support agent). Every module in src/lib/eprolo/ is complete
+// EXCEPT src/lib/eprolo/api.ts, which holds the five wire-format calls and is
+// deliberately unimplemented until that document is available. The integration
+// stays inert until then — see docs/EPROLO_Integration_Plan.md.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The single EPROLO connection (one row, id = "default"). Credentials live only in
+// env (EPROLO_API_KEY); this row holds the admin-facing status and, if EPROLO turns
+// out to issue tokens rather than accept a static key, the cached token.
+model EproloAccount {
+  id           String    @id @default("default")
+  accessToken  String? // only used if EPROLO issues tokens (unknown until the API doc arrives)
+  tokenExpires DateTime?
+  status       String    @default("DISCONNECTED") // CONNECTED | ERROR | DISCONNECTED
+  lastError    String?
+  lastCheckAt  DateTime?
+  updatedAt    DateTime  @default(now()) @updatedAt
+}
+
+// Cached snapshot of an EPROLO catalogue product. The admin browse/search/import read
+// this table, never the live API, so importing is fast and cannot hit a rate limit.
+// Filled by syncEproloCatalogPage() — whichever way EPROLO exposes its catalogue
+// (search, bulk feed or paged crawl), the snapshot is the same.
+model EproloCatalogItem {
+  id            String   @id @default(cuid())
+  epId          String   @unique // EPROLO product id
+  epSku         String   @unique // EPROLO product SKU
+  name          String   @default("")
+  description   String   @default("") // plain text, already stripped of HTML
+  costCents     Int      @default(0) // supplier cost in EUR cents (converted at snapshot time)
+  image         String? // cover image URL
+  images        String   @default("[]") // JSON array of image URLs
+  category      String? // EPROLO category label/id this item was pulled under
+  stock         Int      @default(0) // total available units across variants
+  weightGrams   Int      @default(500)
+  active        Boolean  @default(true)
+  hasVariations Boolean  @default(false)
+  raw           Json? // normalised EproloSourceProduct payload, read on import
+  lastSeenAt    DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([category])
+  @@index([active])
+}
+
+// Maps one imported Olozzo Product to its EPROLO source product. @unique on both sides
+// prevents importing the same EPROLO product twice.
+model EproloProduct {
+  id           String    @id @default(cuid())
+  productId    String    @unique // -> Product.id (not a relation: keeps Product model untouched)
+  epId         String    @unique // EPROLO product id
+  epSku        String    @unique // EPROLO product SKU
+  category     String? // category the product was imported under
+  lastSyncedAt DateTime?
+  syncStatus   String    @default("OK") // OK | STOCK_OUT | REMOVED | ERROR
+  raw          Json? // last EPROLO payload, for debugging
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([syncStatus])
+}
+
+// Maps one Olozzo ProductVariant to its BigBuy variation (for stock sync and order line items).
+// cjVariant's analogue — bbSku is the per-variation reference sent as order `reference`.
+model BigBuyVariant {
+  id          String @id @default(cuid())
+  variantId   String @unique // -> ProductVariant.id
+  bbVariation Int? // BigBuy variation id (null for single-variant products)
+  bbSku       String // BigBuy variation reference (SKU) — used as order `reference`
+}
+
+// Audit of every BigBuy API operation (mirrors CjSyncLog / PaymentLog).
+model BigBuySyncLog {
+  id        String   @id @default(cuid())
+  kind      String // auth | catalog-sync | import | order-check | order-push | track-sync
+  refId     String? // productId / supplierOrderId / bigbuy order id
+  level     String // INFO | WARN | ERROR
+  message   String
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([kind, createdAt])
+  @@index([level, createdAt])
+}
+
+// Maps one Olozzo ProductVariant to its EPROLO variant (for stock sync and order line items).
+// epSku is the per-variant reference sent with an EPROLO order line.
+model EproloVariant {
+  id          String @id @default(cuid())
+  variantId   String @unique // -> ProductVariant.id
+  epVariantId String // EPROLO variant id
+  epSku       String // EPROLO variant SKU — used as the order line reference
+
+  @@index([epSku])
+}
+
+// Persistent progress of the EPROLO catalogue crawl (one singleton row, id = "default").
+// EPROLO's catalogue endpoint only takes a page number, so a full crawl is many pages.
+// This row lets an interrupted crawl RESUME from the next unprocessed page instead of
+// restarting at 1. Progress is written after EACH successfully processed page, so a
+// server restart, timeout or closed browser never loses more than the page in flight,
+// and a FAILED page never advances the cursor.
+model EproloImportProgress {
+  id             String    @id @default("default")
+  status         String    @default("IDLE") // IDLE | RUNNING | PAUSED | COMPLETED | FAILED
+  lastPage       Int       @default(0) // last page SUCCESSFULLY processed (0 = none yet)
+  nextPage       Int       @default(1) // next page to fetch on resume
+  totalPages     Int? // only if EPROLO ever exposes a total (it does not today)
+  pagesProcessed Int       @default(0) // cumulative successful pages across all sessions
+  itemsCached    Int       @default(0) // cumulative catalogue rows written across all sessions
+  lastError      String? // last failure message, cleared on the next success
+  startedAt      DateTime? // when the current/last crawl run began
+  lastRunAt      DateTime? // heartbeat: updated on every processed page (stale-lock detection)
+  completedAt    DateTime? // when the end of the catalogue was reached
+  updatedAt      DateTime  @default(now()) @updatedAt
+}
+
+// Audit of every EPROLO API operation (mirrors CjSyncLog / BigBuySyncLog / PaymentLog).
+model EproloSyncLog {
+  id        String   @id @default(cuid())
+  kind      String // auth | catalog-sync | import | order-push | track-sync
+  refId     String? // productId / supplierOrderId / eprolo order id
+  level     String // INFO | WARN | ERROR
+  message   String
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([kind, createdAt])
+  @@index([level, createdAt])
 }
