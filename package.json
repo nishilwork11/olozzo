@@ -9,6 +9,8 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test \"src/**/*.test.ts\"",
+    "qa": "node --conditions=react-server --import tsx --env-file=.env scripts/qa-apis.ts",
+    "qa:eprolo": "node --conditions=react-server --import tsx --env-file=.env scripts/eprolo-qa.ts",
     "setup": "prisma db push && tsx prisma/seed.ts",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",

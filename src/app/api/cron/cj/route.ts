@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
+import { recordCronRun } from "@/lib/cron-health.server";
 import { cjConfigured } from "@/lib/cj/client";
 import { pushPendingCjOrders, syncCjTracking } from "@/lib/cj/orders";
 import { syncCjCatalog } from "@/lib/cj/sync";
@@ -14,6 +15,10 @@ export async function GET(req: NextRequest) {
   if (!sameSecret(req.headers.get("authorization") ?? "", `Bearer ${secret}`)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  // Heartbeat FIRST, before any gate: the admin page uses it to answer "is anything calling
+  // this endpoint at all?", which stays true even on a tick that goes on to skip.
+  await recordCronRun("cj", "Cron tick");
+
   if (!cjConfigured()) return NextResponse.json({ skipped: "CJ not configured" });
 
   // Run sequentially: all three share the CJ request throttle anyway.

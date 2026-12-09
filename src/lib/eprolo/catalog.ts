@@ -1,6 +1,17 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
 import { epFetchCatalogPage, eproloContractReady } from "./api";
+import {
+  completionFromRun,
+  crawlPages,
+  cursorAfterFailure,
+  cursorAfterSuccess,
+  isResumingCrawl,
+  planBrowseTopUp,
+  planCatalogCrawl,
+  refreshDays,
+  topUpPages,
+} from "./catalog-schedule";
 import { eproloConfigured } from "./client";
 import { logEprolo } from "./log";
 import { baseCostCents, cleanImages, totalStock } from "./map";
@@ -15,8 +26,14 @@ import { db } from "@/lib/db";
 // filtering, pagination and import all run against Postgres. Browsing therefore costs
 // no API calls and cannot hit an unknown rate limit.
 
-/** Write one normalised EPROLO product into the snapshot. Pure DB work — no API calls. */
-export async function upsertCatalogItem(p: EproloSourceProduct): Promise<void> {
+/**
+ * Write one normalised EPROLO product into the snapshot. Pure DB work — no API calls.
+ *
+ * Reports whether the row was NEW, because the crawl's "products copied" figure must count
+ * products, not writes: re-walking a page that is already cached rewrites 20 rows and adds
+ * nothing, and counting those made the admin panel's total drift upwards for ever.
+ */
+export async function upsertCatalogItem(p: EproloSourceProduct): Promise<{ created: boolean }> {
   const images = cleanImages(p.images);
   const fields = {
     epSku: p.epSku,
@@ -33,11 +50,13 @@ export async function upsertCatalogItem(p: EproloSourceProduct): Promise<void> {
     raw: p as unknown as Prisma.InputJsonValue,
     lastSeenAt: new Date(),
   };
+  const existing = await db.eproloCatalogItem.findUnique({ where: { epId: p.epId }, select: { id: true } });
   await db.eproloCatalogItem.upsert({
     where: { epId: p.epId },
     create: { epId: p.epId, ...fields },
     update: fields,
   });
+  return { created: existing == null };
 }
 
 // ── persistent crawl progress ─────────────────────────────────────────────────
@@ -121,7 +140,15 @@ export async function syncEproloCatalogPages(opts: {
   pageSize?: number;
   maxPages?: number;
   reset?: boolean;
-} = {}): Promise<{ items: number; pages: number; nextPage: number | null; status: string; startedPage: number }> {
+} = {}): Promise<{
+  items: number;
+  created: number;
+  pages: number;
+  nextPage: number | null;
+  status: string;
+  startedPage: number;
+  resuming: boolean;
+}> {
   if (!eproloConfigured()) throw new Error("EPROLO_API_KEY is not configured.");
   if (!eproloContractReady()) {
     throw new Error(
@@ -156,7 +183,11 @@ export async function syncEproloCatalogPages(opts: {
   const progress = await db.eproloImportProgress.findUniqueOrThrow({ where: { id: PROGRESS_ID } });
   let page = Math.max(1, opts.page ?? progress.nextPage);
   const startedPage = page;
+  // Only a run that is actually walking the saved crawl owns the cursor. A one-off page
+  // retry must leave it exactly where it was — see isResumingCrawl in ./catalog-schedule.
+  const resuming = isResumingCrawl(opts.page, progress.nextPage);
   let items = 0;
+  let created = 0;
   let pages = 0;
   let nextPage: number | null = page;
   let status = "PAUSED";
@@ -172,37 +203,44 @@ export async function syncEproloCatalogPages(opts: {
         const msg = err instanceof Error ? err.message : "page fetch failed";
         await db.eproloImportProgress.update({
           where: { id: PROGRESS_ID },
-          data: { status: "FAILED", nextPage: page, lastError: `Page ${page}: ${msg}`, lastRunAt: new Date() },
+          data: {
+            status: "FAILED",
+            ...cursorAfterFailure({ page, resuming }),
+            lastError: `Page ${page}: ${msg}`,
+            lastRunAt: new Date(),
+          },
         });
         await logEprolo("catalog-sync", "ERROR", `Catalogue pull failed on page ${page}: ${msg}`);
         throw err;
       }
 
-      let pageItems = 0;
+      let pageNew = 0;
       for (const item of result.items) {
         if (!item.epId || !item.epSku) continue; // a product we cannot key or order is useless
-        await upsertCatalogItem(item);
+        const write = await upsertCatalogItem(item);
         items++;
-        pageItems++;
+        if (write.created) pageNew++;
       }
+      created += pageNew;
       pages++;
 
       const atEnd = result.nextPage == null;
+      const completed = completionFromRun({ atEnd, resuming });
       nextPage = result.nextPage;
-      status = atEnd ? "COMPLETED" : "PAUSED";
+      status = completed ? "COMPLETED" : "PAUSED";
 
       // Persist AFTER the page is fully processed — this is the resumable checkpoint.
       await db.eproloImportProgress.update({
         where: { id: PROGRESS_ID },
         data: {
-          lastPage: page,
-          nextPage: atEnd ? page : page + 1,
+          ...cursorAfterSuccess({ page, atEnd, resuming }),
           pagesProcessed: { increment: 1 },
-          itemsCached: { increment: pageItems },
-          status: atEnd ? "COMPLETED" : "RUNNING",
+          // Counts PRODUCTS gained, not rows written: a re-walked page adds nothing.
+          itemsCached: { increment: pageNew },
+          status: completed ? "COMPLETED" : "RUNNING",
           lastError: null,
           lastRunAt: new Date(),
-          ...(atEnd ? { completedAt: new Date() } : {}),
+          ...(completed ? { completedAt: new Date() } : {}),
         },
       });
 
@@ -223,10 +261,91 @@ export async function syncEproloCatalogPages(opts: {
     throw err;
   }
 
-  await logEprolo("catalog-sync", "INFO", `Cached ${items} products across ${pages} page(s) from page ${startedPage}`, {
-    refId: opts.category ?? opts.keyword ?? undefined,
+  await logEprolo(
+    "catalog-sync",
+    "INFO",
+    `Read ${items} products across ${pages} page(s) from page ${startedPage}; ${created} new, ${items - created} already cached` +
+      (resuming ? "" : " (one-off page retry — the crawl cursor was left where it was)"),
+    { refId: opts.category ?? opts.keyword ?? undefined },
+  );
+  return { items, created, pages, nextPage, status, startedPage, resuming };
+}
+
+// ── automatic crawling (the cron tick) ───────────────────────────────────────
+
+export type CronCrawlResult =
+  | { skipped: string }
+  | { error: string }
+  | { items: number; created: number; pages: number; startedPage: number; nextPage: number | null; status: string; reset: boolean };
+
+/**
+ * Advance the catalogue crawl a few pages, for /api/cron/eprolo.
+ *
+ * This is the whole point of the background job: EPROLO's catalogue endpoint takes a page
+ * number and nothing else, so the snapshot can only be filled a page at a time. Without
+ * this the admin does that by hand, clicking "Resume pull" over and over. Here the same
+ * crawl inches forward on every tick and the snapshot fills itself; the button stays as a
+ * "bring more in right now" control.
+ *
+ * Deliberately total — it reports a failure rather than throwing. A catalogue page is the
+ * least urgent thing the EPROLO cron does, and letting it fail the request would take
+ * order push and tracking down with it.
+ */
+export async function crawlEproloCatalogForCron(): Promise<CronCrawlResult> {
+  const progress = await getEproloImportProgress();
+  const plan = planCatalogCrawl(
+    { status: progress.status, completedAt: progress.completedAt, running: progress.running },
+    {
+      now: new Date(),
+      pages: crawlPages(process.env.EPROLO_CATALOG_CRON_PAGES),
+      refreshDays: refreshDays(process.env.EPROLO_CATALOG_REFRESH_DAYS),
+    },
+  );
+  if (!plan.crawl) return { skipped: plan.reason };
+
+  try {
+    const res = await syncEproloCatalogPages({ maxPages: plan.maxPages, reset: plan.reset });
+    return { ...res, reset: plan.reset };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : "catalogue crawl failed";
+    await logEprolo("catalog-sync", "ERROR", `Automatic catalogue crawl failed: ${error}`);
+    return { error };
+  }
+}
+
+/**
+ * Pull just enough catalogue to fill the browse page being rendered, then return.
+ *
+ * This is what lets the admin forget the snapshot exists. EPROLO's catalogue endpoint has
+ * no search and no total (see ./catalog-schedule), so the snapshot cannot be done away
+ * with — but filling it does not have to be the admin's job. The cron fills it in the
+ * background; this fills it in front of them when they get ahead of the cron, or when
+ * nothing has filled it at all because the server has no cron scheduled.
+ *
+ * Never throws and never blocks rendering on a failure: an EPROLO outage must leave the
+ * admin browsing what is already cached, not staring at an error page.
+ */
+export async function topUpEproloCatalog(needed: number): Promise<void> {
+  if (!eproloConfigured() || !eproloContractReady()) return;
+
+  const [cached, progress] = await Promise.all([db.eproloCatalogItem.count(), getEproloImportProgress()]);
+  const plan = planBrowseTopUp({
+    cached,
+    needed,
+    status: progress.status,
+    running: progress.running,
+    budget: topUpPages(process.env.EPROLO_BROWSE_TOPUP_PAGES),
   });
-  return { items, pages, nextPage, status, startedPage };
+  if (!plan.crawl) return;
+
+  try {
+    await syncEproloCatalogPages({ maxPages: plan.maxPages });
+  } catch (err) {
+    // Already logged by syncEproloCatalogPages for a page failure; swallow the rest so a
+    // dead EPROLO cannot take the browse page down with it.
+    const msg = err instanceof Error ? err.message : "top-up failed";
+    if (!/already running/i.test(msg)) await logEprolo("catalog-sync", "WARN", `On-demand catalogue top-up failed: ${msg}`);
+  }
 }
 
 // ── admin browse (reads the snapshot, not the API) ───────────────────────────
@@ -277,14 +396,22 @@ export async function epBrowse(opts: {
   };
 }
 
-/** Distinct categories present in the snapshot, for the browse filter. */
-export async function epCategories(): Promise<string[]> {
-  const rows = await db.eproloCatalogItem.findMany({
+/**
+ * Categories present in the snapshot, for the browse filter, biggest first.
+ *
+ * EPROLO identifies categories by number only — its catalogue payload carries `wareTypeId`
+ * and `wareTypeTwoId` and no name field anywhere, so there is no label to capture and none
+ * is invented here. Returning the product count is what makes a bare number usable: an
+ * admin can tell "24 — 505 products" is the main clothing bucket, and ordering by size puts
+ * the categories worth browsing at the top.
+ */
+export async function epCategories(): Promise<{ id: string; count: number }[]> {
+  const rows = await db.eproloCatalogItem.groupBy({
+    by: ["category"],
     where: { category: { not: null } },
-    distinct: ["category"],
-    select: { category: true },
-    orderBy: { category: "asc" },
+    _count: { _all: true },
+    orderBy: { _count: { category: "desc" } },
     take: 200,
   });
-  return rows.map((r) => r.category!).filter(Boolean);
+  return rows.filter((r) => r.category).map((r) => ({ id: r.category!, count: r._count._all }));
 }

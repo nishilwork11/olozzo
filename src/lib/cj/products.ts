@@ -4,8 +4,10 @@ import bcrypt from "bcryptjs";
 import { cjGet } from "./client";
 import { usdToEurCents } from "./fx";
 import { logCj } from "./log";
-import { HOUSE_STORE_SLUG } from "@/lib/catalog";
+import { cjStockFromRows, type CjStockRow } from "./stock";
 import { db } from "@/lib/db";
+import type { ImportStore } from "@/lib/import-target";
+import { resolveImportStore } from "@/lib/import-target.server";
 import { retailFromCost } from "@/lib/pricing";
 import { slugify } from "@/lib/utils";
 
@@ -136,12 +138,17 @@ export async function cjCategories(): Promise<CjCategory[]> {
 
 export type CjBrowseItem = { pid: string; sku: string; name: string; priceUsd: number; image: string | null };
 
+// listV2 takes the search term as `keyWord` and pages with `page` (1-based) and `size`. It does NOT accept pageNum/pageSize: those are
+// ignored silently and every request comes back as page 1 at CJ's default size of 10 — verified
+// against the live API by scripts/qa-apis.ts, which compares consecutive pages for overlap and
+// checks that a keyword actually narrows the result set. productNameEn is NOT accepted either:
+// it was silently ignored, so every search returned the unfiltered 6,000-product catalogue.
 export async function cjSearch(opts: { keyword?: string; categoryId?: string; page?: number; pageSize?: number }): Promise<{ items: CjBrowseItem[]; total: number }> {
   const data = await cjGet<unknown>("/product/listV2", {
-    productNameEn: opts.keyword,
+    keyWord: opts.keyword,
     categoryId: opts.categoryId,
-    pageNum: opts.page ?? 1,
-    pageSize: opts.pageSize ?? 20,
+    page: opts.page ?? 1,
+    size: opts.pageSize ?? 20,
   });
   const items = pickItems(data)
     .map((p) => ({ item: p, pid: p.pid ?? p.id }))
@@ -188,9 +195,12 @@ function pickVariants(node: unknown, depth = 0): CjVariantRaw[] {
   return [];
 }
 
-// Imported variants start sellable: CJ warehouses hold large stock and true availability
-// is re-checked at fulfilment. Stock sync can refine this later.
-const DEFAULT_IMPORT_STOCK = 999;
+// Fallback only, for a variant CJ will not report stock for. It used to be what EVERY
+// imported variant got, which meant no CJ product was ever really out of stock: the oversell
+// guard in markOrderPaid could not fire, and syncCjCatalog never corrected it. Real stock now
+// comes from cjVariantStock(); this is the "CJ did not answer" case, kept small enough that
+// an unknown variant cannot be sold in quantity.
+const UNKNOWN_STOCK_FALLBACK = 5;
 
 // ── virtual supplier ────────────────────────────────────────────────────────────
 
@@ -223,13 +233,16 @@ export async function ensureCjSupplier() {
 
 // ── import ────────────────────────────────────────────────────────────────────
 
-export type ImportResult = { ok: true; productId: string; storeProductId: string } | { ok: false; error: string };
+export type ImportResult =
+  | { ok: true; productId: string; storeProductId: string; store: ImportStore }
+  | { ok: false; error: string };
 
 /**
- * Import one CJ product into the catalogue and publish it to the house store.
+ * Import one CJ product into the catalogue and publish it to the store the admin chose
+ * (opts.storeId), falling back to the house store when none is given.
  * Dedupes on CjProduct.cjPid, so importing the same product twice is a no-op.
  */
-export async function importCjProduct(pid: string, opts: { markupPercent?: number } = {}): Promise<ImportResult> {
+export async function importCjProduct(pid: string, opts: { markupPercent?: number; storeId?: string } = {}): Promise<ImportResult> {
   const already = await db.cjProduct.findUnique({ where: { cjPid: pid } });
   if (already) return { ok: false, error: "This product has already been imported." };
 
@@ -243,8 +256,9 @@ export async function importCjProduct(pid: string, opts: { markupPercent?: numbe
   }
 
   const supplier = await ensureCjSupplier();
-  const house = await db.store.findUnique({ where: { slug: HOUSE_STORE_SLUG } });
-  if (!house) return { ok: false, error: `House store "${HOUSE_STORE_SLUG}" not found. Seed the shop first.` };
+  const target = await resolveImportStore(opts.storeId);
+  if (!target.ok) return { ok: false, error: target.error };
+  const store = target.store;
 
   // Variants are a separate CJ call; tolerate failure (product may be single-variant).
   let rawVariants: CjVariantRaw[] = [];
@@ -254,7 +268,7 @@ export async function importCjProduct(pid: string, opts: { markupPercent?: numbe
     rawVariants = [];
   }
 
-  const markup = opts.markupPercent ?? house.markupPercent;
+  const markup = opts.markupPercent ?? store.markupPercent;
   const title = nameOf(detail);
   const description = htmlToText(detail.description || "") || title;
   const baseSku = detail.productSku || detail.sku || `CJ-${pid}`;
@@ -266,18 +280,22 @@ export async function importCjProduct(pid: string, opts: { markupPercent?: numbe
   const baseCost = usdToEurCents(baseCostUsd);
   const weightGrams = rawVariants.find((v) => v.variantWeight && v.variantWeight > 0)?.variantWeight ?? 500;
 
+  // Real stock, per variant, before anything is published: importing a sold-out product as
+  // sellable is how a shop takes money for goods CJ cannot ship.
+  const stockByVid = await cjVariantStock(rawVariants.map((v) => v.vid ?? "").filter(Boolean));
+
   const variantData =
     rawVariants.length > 0
       ? rawVariants.map((v, i) => ({
           name: v.variantNameEn ?? v.variantName ?? v.variantKey ?? `Variant ${i + 1}`,
           sku: v.variantSku || `${baseSku}-${i + 1}`,
           costPrice: usdToEurCents(num(v.variantSellPrice)) || baseCost,
-          stock: DEFAULT_IMPORT_STOCK,
+          stock: v.vid && stockByVid.has(v.vid) ? stockByVid.get(v.vid)! : UNKNOWN_STOCK_FALLBACK,
           position: i,
         }))
-      : [{ name: "Default", sku: baseSku, costPrice: baseCost, stock: DEFAULT_IMPORT_STOCK, position: 0 }];
+      : [{ name: "Default", sku: baseSku, costPrice: baseCost, stock: UNKNOWN_STOCK_FALLBACK, position: 0 }];
 
-  const retail = retailFromCost(baseCost, markup, house.priceEnding99);
+  const retail = retailFromCost(baseCost, markup, store.priceEnding99);
 
   try {
     const result = await db.$transaction(async (tx) => {
@@ -311,11 +329,11 @@ export async function importCjProduct(pid: string, opts: { markupPercent?: numbe
         }
       }
 
-      // Publish to the house store so it appears in the shop immediately.
-      const slug = await uniqueStoreSlug(tx, house.id, slugify(title));
+      // Publish to the chosen store so it appears in that storefront immediately.
+      const slug = await uniqueStoreSlug(tx, store.id, slugify(title));
       const storeProduct = await tx.storeProduct.create({
         data: {
-          storeId: house.id,
+          storeId: store.id,
           productId: product.id,
           title,
           slug,
@@ -327,7 +345,7 @@ export async function importCjProduct(pid: string, opts: { markupPercent?: numbe
     });
 
     await logCj("import", "INFO", `Imported "${title}" (${pid})`, { refId: result.productId });
-    return { ok: true, ...result };
+    return { ok: true, ...result, store };
   } catch (err) {
     const error = err instanceof Error ? err.message : "Import failed";
     await logCj("import", "ERROR", `Import failed for ${pid}: ${error}`, { refId: pid });
@@ -345,4 +363,28 @@ async function uniqueStoreSlug(tx: Prisma.TransactionClient, storeId: string, ba
     slug = `${root}-${i}`;
   }
   return `${root}-${Date.now()}`;
+}
+
+// ── live stock ────────────────────────────────────────────────────────────────
+
+/**
+ * Units CJ can ship of each of these variants, keyed by vid.
+ *
+ * One call per vid, because CJ's stock endpoint takes a single vid. Variants CJ refuses to
+ * answer for are left OUT of the map rather than recorded as zero: the caller must be able
+ * to tell "CJ says none left" from "CJ did not say", and silently zeroing a variant would
+ * pull a sellable product off the shop.
+ */
+export async function cjVariantStock(vids: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  for (const vid of vids) {
+    if (!vid) continue;
+    try {
+      const rows = await cjGet<CjStockRow[]>("/product/stock/queryByVid", { vid });
+      out.set(vid, cjStockFromRows(Array.isArray(rows) ? rows : []));
+    } catch {
+      // Leave it absent — see above.
+    }
+  }
+  return out;
 }

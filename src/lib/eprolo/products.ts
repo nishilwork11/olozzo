@@ -5,13 +5,14 @@ import { epAddProduct, epFetchProduct, eproloContractReady } from "./api";
 import { logEprolo } from "./log";
 import { baseCostCents, variantPairs } from "./map";
 import type { EproloSourceProduct } from "./types";
-import { HOUSE_STORE_SLUG } from "@/lib/catalog";
 import { db } from "@/lib/db";
+import type { ImportStore } from "@/lib/import-target";
+import { resolveImportStore } from "@/lib/import-target.server";
 import { retailFromCost } from "@/lib/pricing";
 import { parseImages, slugify } from "@/lib/utils";
 
 // Import a cached EPROLO catalogue item into the Olozzo catalogue and publish it to the
-// house store — the mirror of src/lib/cj/products.ts and src/lib/bigbuy/products.ts.
+// chosen store — the mirror of src/lib/cj/products.ts and src/lib/bigbuy/products.ts.
 //
 // The Olozzo side imports from the local snapshot (EproloCatalogItem) that catalog.ts
 // fills. The EPROLO side needs TWO calls, and skipping them produces a product that
@@ -60,14 +61,17 @@ export async function ensureEproloSupplier() {
   });
 }
 
-export type ImportResult = { ok: true; productId: string; storeProductId: string } | { ok: false; error: string };
+export type ImportResult =
+  | { ok: true; productId: string; storeProductId: string; store: ImportStore }
+  | { ok: false; error: string };
 
 /**
  * Import one cached EPROLO product (by its EPROLO id) into the catalogue and publish it
- * to the house store. Dedupes on EproloProduct.epId, so a repeat import is refused
+ * to the store the admin chose (opts.storeId), falling back to the house store when none is
+ * given. Dedupes on EproloProduct.epId, so a repeat import is refused
  * rather than creating a second copy.
  */
-export async function importEproloProduct(epId: string, opts: { markupPercent?: number } = {}): Promise<ImportResult> {
+export async function importEproloProduct(epId: string, opts: { markupPercent?: number; storeId?: string } = {}): Promise<ImportResult> {
   const already = await db.eproloProduct.findUnique({ where: { epId } });
   if (already) return { ok: false, error: "This product has already been imported." };
 
@@ -81,8 +85,9 @@ export async function importEproloProduct(epId: string, opts: { markupPercent?: 
   }
 
   const supplier = await ensureEproloSupplier();
-  const house = await db.store.findUnique({ where: { slug: HOUSE_STORE_SLUG } });
-  if (!house) return { ok: false, error: `House store "${HOUSE_STORE_SLUG}" not found. Seed the shop first.` };
+  const target = await resolveImportStore(opts.storeId);
+  if (!target.ok) return { ok: false, error: target.error };
+  const store = target.store;
 
   const title = item.name || item.epSku;
   const description = item.description || title;
@@ -91,8 +96,8 @@ export async function importEproloProduct(epId: string, opts: { markupPercent?: 
   if (baseCost <= 0) {
     return { ok: false, error: "EPROLO reported no usable cost for this product, so no retail price can be set." };
   }
-  const markup = opts.markupPercent ?? house.markupPercent;
-  const retail = retailFromCost(baseCost, markup, house.priceEnding99);
+  const markup = opts.markupPercent ?? store.markupPercent;
+  const retail = retailFromCost(baseCost, markup, store.priceEnding99);
   const pairs = variantPairs(source);
 
   try {
@@ -138,9 +143,9 @@ export async function importEproloProduct(epId: string, opts: { markupPercent?: 
         });
       }
 
-      const slug = await uniqueStoreSlug(tx, house.id, slugify(title));
+      const slug = await uniqueStoreSlug(tx, store.id, slugify(title));
       const storeProduct = await tx.storeProduct.create({
-        data: { storeId: house.id, productId: product.id, title, slug, description, price: retail },
+        data: { storeId: store.id, productId: product.id, title, slug, description, price: retail },
       });
       return { productId: product.id, storeProductId: storeProduct.id };
     });
@@ -171,7 +176,7 @@ export async function importEproloProduct(epId: string, opts: { markupPercent?: 
     await logEprolo("import", "INFO", `Imported "${title}" (${item.epSku}) and registered it with EPROLO`, {
       refId: result.productId,
     });
-    return { ok: true, ...result };
+    return { ok: true, ...result, store };
   } catch (err) {
     const error = err instanceof Error ? err.message : "Import failed";
     await logEprolo("import", "ERROR", `Import failed for ${item.epSku}: ${error}`, { refId: item.epSku });
