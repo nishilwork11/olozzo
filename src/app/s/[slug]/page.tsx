@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import type { Prisma } from "@prisma/client";
 import { AutoSubmitSelect } from "@/components/client";
 import { ProductCard } from "@/components/store/ProductCard";
+import { dedupeByProduct, storefrontListingWhere } from "@/lib/catalog";
 import { db } from "@/lib/db";
 import { variantRetailPrice } from "@/lib/pricing";
 import { getStorefront } from "@/lib/store";
@@ -30,11 +31,7 @@ export default async function StoreHome({
   if (!store) notFound();
 
   const sortKey: SortKey = sort && sort in SORTS ? (sort as SortKey) : "featured";
-  const baseWhere: Prisma.StoreProductWhereInput = {
-    storeId: store.id,
-    active: true,
-    product: { active: true, supplier: { status: "APPROVED" } },
-  };
+  const baseWhere: Prisma.StoreProductWhereInput = storefrontListingWhere(store);
   const where: Prisma.StoreProductWhereInput = {
     ...baseWhere,
     ...(q ? { OR: [{ title: { contains: q, mode: "insensitive" } }, { description: { contains: q, mode: "insensitive" } }] } : {}),
@@ -42,7 +39,9 @@ export default async function StoreHome({
   };
 
   const [products, categories] = await Promise.all([
-    db.storeProduct.findMany({ where, include: { product: { include: { variants: { where: { position: { lt: 999 } } } } } }, orderBy: SORTS[sortKey].orderBy }),
+    db.storeProduct
+      .findMany({ where, include: { product: { include: { variants: { where: { position: { lt: 999 } } } } } }, orderBy: SORTS[sortKey].orderBy })
+      .then(dedupeByProduct),
     db.category.findMany({ where: { products: { some: { storeProducts: { some: baseWhere } } } }, orderBy: { name: "asc" } }),
   ]);
 

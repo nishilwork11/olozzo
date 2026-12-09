@@ -48,13 +48,20 @@ function throttle<T>(fn: () => Promise<T>): Promise<T> {
 type CjEnvelope<T> = { code: number; result: boolean; message: string; data: T };
 
 async function rawFetch<T>(path: string, init: RequestInit): Promise<T> {
-  const res = await throttle(() =>
-    fetch(`${BASE}${path}`, {
-      ...init,
-      headers: { "Content-Type": "application/json", ...(init.headers ?? {}) },
-      cache: "no-store",
-    }),
-  );
+  let res: Response;
+  try {
+    res = await throttle(() =>
+      fetch(`${BASE}${path}`, {
+        ...init,
+        headers: { "Content-Type": "application/json", ...(init.headers ?? {}) },
+        cache: "no-store",
+      }),
+    );
+  } catch (err) {
+    // Node's fetch reports every network fault as the bare string "fetch failed", which tells
+    // an admin nothing and looks identical to a rejected key. Name the host and the cause.
+    throw new CjError(`Could not reach CJdropshipping at ${hostOf(BASE)} (${causeOf(err)}).`, 0);
+  }
   let body: CjEnvelope<T>;
   try {
     body = (await res.json()) as CjEnvelope<T>;
@@ -177,4 +184,22 @@ export async function cjStatus() {
     lastCheckAt: acc?.lastCheckAt ?? null,
     tokenExpires: acc?.tokenExpires ?? null,
   };
+}
+
+/** The host part of a base URL, for an error message that says where we tried to go. */
+function hostOf(base: string): string {
+  try {
+    return new URL(base).host;
+  } catch {
+    return base;
+  }
+}
+
+/** The underlying reason a fetch failed, which Node hides one or two levels down. */
+function causeOf(err: unknown): string {
+  const cause = (err as { cause?: unknown })?.cause;
+  const code = (cause as { code?: string })?.code ?? (err as { code?: string })?.code;
+  if (code) return String(code);
+  if (cause instanceof Error && cause.message) return cause.message;
+  return err instanceof Error ? err.message : String(err);
 }

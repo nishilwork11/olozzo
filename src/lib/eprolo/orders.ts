@@ -1,6 +1,7 @@
 import "server-only";
-import { epFetchOrderStatus, epSubmitOrder, eproloOrdersReady } from "./api";
+import { epFetchOrderStatus, epSubmitOrder, eproloContractReady, eproloOrdersReady } from "./api";
 import { eproloConfigured } from "./client";
+import { orderGateReason } from "./gates";
 import { logEprolo } from "./log";
 import { orderLines } from "./map";
 import { EPROLO_SUPPLIER_EMAIL } from "./products";
@@ -39,9 +40,13 @@ export async function eproloSupplierId(): Promise<string | null> {
 }
 
 export async function pushPendingEproloOrders(limit = 20): Promise<{ pushed: number; failed: number; skipped?: string }> {
-  if (!eproloConfigured() || !eproloOrdersReady()) {
-    return { pushed: 0, failed: 0, skipped: "EPROLO order API not implemented yet" };
-  }
+  // The order API IS implemented; it is gated. Say which switch, not "not implemented".
+  const gate = orderGateReason({
+    configured: eproloConfigured(),
+    contractReady: eproloContractReady(),
+    ordersReady: eproloOrdersReady(),
+  });
+  if (gate) return { pushed: 0, failed: 0, skipped: gate };
   const supplierId = await eproloSupplierId();
   if (!supplierId) return { pushed: 0, failed: 0 };
 
@@ -139,9 +144,12 @@ function eproloTrackingUrl(carrier: string, trackingNumber: string): string {
  * per fulfilment+tracking number however often this runs.
  */
 export async function syncEproloTracking(limit = 30): Promise<{ updated: number; shipped: number; skipped?: string }> {
-  if (!eproloConfigured() || !eproloOrdersReady()) {
-    return { updated: 0, shipped: 0, skipped: "EPROLO order API not implemented yet" };
-  }
+  const gate = orderGateReason({
+    configured: eproloConfigured(),
+    contractReady: eproloContractReady(),
+    ordersReady: eproloOrdersReady(),
+  });
+  if (gate) return { updated: 0, shipped: 0, skipped: gate };
   const supplierId = await eproloSupplierId();
   if (!supplierId) return { updated: 0, shipped: 0 };
 

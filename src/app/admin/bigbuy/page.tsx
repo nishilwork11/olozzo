@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Database, PackageSearch, PlugZap, RefreshCw } from "lucide-react";
+import { CronStatus } from "@/components/admin/CronStatus";
 import { SubmitButton } from "@/components/client";
 import { Badge, Card, CardHeader, EmptyState, Flash, PageHeader, StatusBadge } from "@/components/ui";
 import { bigBuyStatus } from "@/lib/bigbuy/client";
@@ -12,12 +13,16 @@ export const metadata: Metadata = { title: "BigBuy · Admin" };
 
 export default async function AdminBigBuy({ searchParams }: { searchParams: Promise<{ ok?: string; error?: string }> }) {
   const flash = await searchParams;
-  const [status, imported, logs, cachedCount] = await Promise.all([
+  const [status, imported, logs, cachedCount, taxonomyGroups] = await Promise.all([
     bigBuyStatus(),
     db.bigBuyProduct.findMany({ orderBy: { createdAt: "desc" }, take: 50 }),
     db.bigBuySyncLog.findMany({ orderBy: { createdAt: "desc" }, take: 15 }),
     db.bigBuyCatalogItem.count(),
+    // How much of BigBuy's catalogue has been loaded, derived from the snapshot itself —
+    // the same source the background crawl uses to decide what to fetch next.
+    db.bigBuyCatalogItem.groupBy({ by: ["parentTaxonomy"], where: { parentTaxonomy: { not: null } } }),
   ]);
+  const cachedTaxonomies = taxonomyGroups.length;
   const products = await db.product.findMany({
     where: { id: { in: imported.map((b) => b.productId) } },
     select: { id: true, title: true },
@@ -31,6 +36,8 @@ export default async function AdminBigBuy({ searchParams }: { searchParams: Prom
         description="Connect your BigBuy account, cache its catalogue, then browse and import products. BigBuy products are fulfilled automatically after payment — Stripe checkout is unaffected."
       />
       <Flash {...flash} />
+
+      <CronStatus supplier="bigbuy" path="/api/cron/bigbuy" />
 
       <div className="grid gap-6 lg:grid-cols-3">
         <Card className="p-6 lg:col-span-1">
@@ -80,22 +87,41 @@ export default async function AdminBigBuy({ searchParams }: { searchParams: Prom
         <Card className="p-6 lg:col-span-2">
           <div className="flex items-center gap-2">
             <Database className="text-brand-600" size={18} />
-            <h2 className="font-semibold">Catalogue cache</h2>
+            <h2 className="font-semibold">Catalogue</h2>
           </div>
+          {/* BigBuy has no keyword search, so a local snapshot is unavoidable — but filling it
+              is no longer the admin's job: the cron widens it one taxonomy per tick and the
+              browse page fills it on first use. The controls below are a fallback only. */}
           <p className="mt-2 text-sm text-ink-500">
-            BigBuy has no live product search, so products are pulled one first-level taxonomy at a time into a local
-            cache that Browse &amp; import reads. <span className="font-medium text-ink-700">{cachedCount.toLocaleString()}</span> products cached.
+            <span className="font-medium text-ink-700">{cachedCount.toLocaleString()}</span> BigBuy products are ready to
+            search and add to your shop, across {cachedTaxonomies} {cachedTaxonomies === 1 ? "category" : "categories"},
+            and more load on their own. Nothing to do here: go to <strong>Browse BigBuy products</strong> and add the ones
+            you want.
           </p>
-          <form action={pullBigBuyTaxonomyAction} className="mt-4 flex flex-wrap items-end gap-2">
-            <label className="text-sm">
-              <span className="mb-1 block text-ink-500">First-level taxonomy id</span>
-              <input name="taxonomy" type="number" min="1" placeholder="e.g. 19756" className="input w-48" required />
-            </label>
-            <SubmitButton className="btn btn-primary" pendingText="Pulling…">Pull taxonomy</SubmitButton>
-          </form>
-          <p className="mt-2 text-xs text-ink-400">
-            Find taxonomy ids via <code className="rounded bg-ink-100 px-1">GET /rest/catalog/taxonomies.json?firstLevel</code>.
-          </p>
+          <Link href="/admin/bigbuy/browse" className="btn btn-primary mt-3 inline-flex items-center gap-2">
+            <PackageSearch size={16} /> Browse BigBuy products
+          </Link>
+
+          <details className="mt-4 text-sm">
+            <summary className="cursor-pointer text-xs text-ink-500 hover:text-ink-700">
+              Loading details and manual controls
+            </summary>
+            <p className="mt-2 text-xs text-ink-400">
+              BigBuy serves its catalogue one first-level category at a time and offers no way to search it, so Olozzo
+              keeps its own copy and loads a category at a time in the background. You should not need anything here; it
+              is for pulling one specific category immediately.
+            </p>
+            <form action={pullBigBuyTaxonomyAction} className="mt-3 flex flex-wrap items-end gap-2">
+              <label className="text-sm">
+                <span className="mb-1 block text-ink-500">First-level taxonomy id</span>
+                <input name="taxonomy" type="number" min="1" placeholder="e.g. 19756" className="input w-48" required />
+              </label>
+              <SubmitButton className="btn btn-secondary" pendingText="Loading…">Load this category now</SubmitButton>
+            </form>
+            <p className="mt-2 text-xs text-ink-400">
+              Find taxonomy ids via <code className="rounded bg-ink-100 px-1">GET /rest/catalog/taxonomies.json?firstLevel</code>.
+            </p>
+          </details>
           <hr className="my-4 border-ink-100" />
           <form action={syncBigBuyNowAction}>
             <SubmitButton className="btn btn-secondary inline-flex items-center gap-2" pendingText="Syncing…">

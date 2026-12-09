@@ -3,12 +3,13 @@ import type { Prisma } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import type { BbMerged } from "./catalog";
 import { logBigBuy } from "./log";
-import { HOUSE_STORE_SLUG } from "@/lib/catalog";
 import { db } from "@/lib/db";
+import type { ImportStore } from "@/lib/import-target";
+import { resolveImportStore } from "@/lib/import-target.server";
 import { retailFromCost } from "@/lib/pricing";
 import { slugify } from "@/lib/utils";
 
-// Import a cached BigBuy catalogue item into the Olozzo catalogue and publish it to the house
+// Import a cached BigBuy catalogue item into the Olozzo catalogue and publish it to the chosen
 // store — the mirror of src/lib/cj/products.ts, minus the FX layer (BigBuy prices are EUR).
 
 // Reserved identity for the BigBuy "virtual supplier". All BigBuy-sourced products hang off it,
@@ -43,13 +44,16 @@ export async function ensureBigBuySupplier() {
   });
 }
 
-export type ImportResult = { ok: true; productId: string; storeProductId: string } | { ok: false; error: string };
+export type ImportResult =
+  | { ok: true; productId: string; storeProductId: string; store: ImportStore }
+  | { ok: false; error: string };
 
 /**
- * Import one cached BigBuy product (by its SKU) into the catalogue and publish it to the house store.
+ * Import one cached BigBuy product (by its SKU) into the catalogue and publish it to the store
+ * the admin chose (opts.storeId), falling back to the house store when none is given.
  * Dedupes on BigBuyProduct.bbSku, so importing the same product twice is a no-op.
  */
-export async function importBigBuyProduct(bbSku: string, opts: { markupPercent?: number } = {}): Promise<ImportResult> {
+export async function importBigBuyProduct(bbSku: string, opts: { markupPercent?: number; storeId?: string } = {}): Promise<ImportResult> {
   const already = await db.bigBuyProduct.findUnique({ where: { bbSku } });
   if (already) return { ok: false, error: "This product has already been imported." };
 
@@ -57,16 +61,17 @@ export async function importBigBuyProduct(bbSku: string, opts: { markupPercent?:
   if (!item) return { ok: false, error: "Product is not in the cached BigBuy catalogue. Run a catalogue sync first." };
 
   const supplier = await ensureBigBuySupplier();
-  const house = await db.store.findUnique({ where: { slug: HOUSE_STORE_SLUG } });
-  if (!house) return { ok: false, error: `House store "${HOUSE_STORE_SLUG}" not found. Seed the shop first.` };
+  const target = await resolveImportStore(opts.storeId);
+  if (!target.ok) return { ok: false, error: target.error };
+  const store = target.store;
 
   const merged = (item.raw ?? null) as BbMerged | null;
   const title = item.name || item.bbSku;
   const description = item.description || title;
   const images: string[] = merged?.images?.length ? merged.images : item.image ? [item.image] : [];
   const baseCost = item.costCents;
-  const markup = opts.markupPercent ?? house.markupPercent;
-  const retail = retailFromCost(baseCost, markup, house.priceEnding99);
+  const markup = opts.markupPercent ?? store.markupPercent;
+  const retail = retailFromCost(baseCost, markup, store.priceEnding99);
 
   // Variations come from the cached snapshot. Their display names are the BigBuy SKUs for now:
   // resolving human attribute names needs the variations/attributes/attributesgroups joins — a
@@ -125,15 +130,15 @@ export async function importBigBuyProduct(bbSku: string, opts: { markupPercent?:
         });
       }
 
-      const slug = await uniqueStoreSlug(tx, house.id, slugify(title));
+      const slug = await uniqueStoreSlug(tx, store.id, slugify(title));
       const storeProduct = await tx.storeProduct.create({
-        data: { storeId: house.id, productId: product.id, title, slug, description, price: retail },
+        data: { storeId: store.id, productId: product.id, title, slug, description, price: retail },
       });
       return { productId: product.id, storeProductId: storeProduct.id };
     });
 
     await logBigBuy("import", "INFO", `Imported "${title}" (${item.bbSku})`, { refId: result.productId });
-    return { ok: true, ...result };
+    return { ok: true, ...result, store };
   } catch (err) {
     const error = err instanceof Error ? err.message : "Import failed";
     await logBigBuy("import", "ERROR", `Import failed for ${item.bbSku}: ${error}`, { refId: item.bbSku });

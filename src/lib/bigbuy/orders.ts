@@ -1,5 +1,6 @@
 import "server-only";
-import { bbGet, bbPost, BigBuyError } from "./client";
+import { bbGet, bbPost, bigBuyConfigured, bigBuySandbox, BigBuyError } from "./client";
+import { bigBuyOrderGateReason } from "./gates";
 import { logBigBuy } from "./log";
 import { BIGBUY_SUPPLIER_EMAIL } from "./products";
 import { trackingUrlFor } from "@/lib/carriers";
@@ -19,6 +20,18 @@ import { notifyParcelShipped } from "@/lib/email/notify";
 // Tracking/order-status endpoints are NOT in the official guide, so they are gated behind
 // BIGBUY_TRACKING_ENABLED and isolated in getBigBuyOrderStatus() — confirm the paths against
 // api.bigbuy.eu/rest/doc, then flip the flag on.
+
+/**
+ * May Olozzo create orders at BigBuy? Default NO.
+ *
+ * Deliberately opt-in, like EPROLO_ORDERS_ENABLED: a BigBuy order is irreversible and
+ * spends the prepaid balance, and BIGBUY_SANDBOX cannot be relied on to hold it back
+ * (the sandbox host does not accept connections). Turn this on only after the two-step
+ * check/create flow has been exercised with a working key.
+ */
+function bigBuyOrdersEnabled(): boolean {
+  return String(process.env.BIGBUY_ORDERS_ENABLED ?? "").toLowerCase() === "true";
+}
 
 /** BigBuy virtual supplier id, or null if nothing has been imported yet. */
 export async function bigBuySupplierId(): Promise<string | null> {
@@ -40,7 +53,16 @@ function carriersFromEnv(): { name: string }[] | undefined {
  * Idempotent: only acts on SupplierOrders with no bigBuyOrderId, uses the fulfilment id as
  * BigBuy's internalReference, and stamps the id atomically so a concurrent run cannot double-push.
  */
-export async function pushPendingBigBuyOrders(limit = 20): Promise<{ pushed: number; failed: number }> {
+export async function pushPendingBigBuyOrders(limit = 20): Promise<{ pushed: number; failed: number; skipped?: string }> {
+  // Creating a BigBuy order spends the prepaid balance and cannot be undone, so it needs a
+  // deliberate switch of its own — see ./gates.
+  const gate = bigBuyOrderGateReason({
+    configured: bigBuyConfigured(),
+    ordersEnabled: bigBuyOrdersEnabled(),
+    sandbox: bigBuySandbox(),
+  });
+  if (gate) return { pushed: 0, failed: 0, skipped: gate };
+
   const supplierId = await bigBuySupplierId();
   if (!supplierId) return { pushed: 0, failed: 0 };
 
