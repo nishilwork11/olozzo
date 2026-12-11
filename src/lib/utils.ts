@@ -54,6 +54,20 @@ export function withFlash(path: string, kind: "ok" | "error", message: string): 
   return `${path}${sep}${kind}=${encodeURIComponent(message)}`;
 }
 
+/**
+ * The browse URL to send an admin back to after an import: the page they were on, with the
+ * store they picked and their search still in place, so a run of imports needs one store
+ * pick and one search. Values come off the submitted form; missing and empty keys are dropped.
+ */
+export function backToBrowse(path: string, form: FormData, keys: string[]): string {
+  const qs = new URLSearchParams();
+  for (const k of keys) {
+    const v = str(form, k);
+    if (v) qs.set(k, v);
+  }
+  return qs.toString() ? `${path}?${qs}` : path;
+}
+
 export function str(form: FormData, key: string): string {
   const v = form.get(key);
   return typeof v === "string" ? v.trim() : "";

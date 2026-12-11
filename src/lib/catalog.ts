@@ -3,7 +3,6 @@ import type { Prisma } from "@prisma/client";
 import { unstable_cache } from "next/cache";
 import { cache } from "react";
 import { db } from "@/lib/db";
-import { OPEN_STORE_ENABLED } from "@/lib/features";
 import { parseImages } from "@/lib/utils";
 import trendingList from "../../prisma/catalog/trending.json";
 
@@ -117,26 +116,43 @@ function toListing(sp: ListingRow): ShopListing {
   };
 }
 
-/** The house store, when it exists and is published (otherwise listings come from all published stores). */
-const getHouseStore = cache(async () => {
-  const store = await db.store.findUnique({ where: { slug: HOUSE_STORE_SLUG }, select: { id: true, published: true } });
-  return store?.published ? store : null;
-});
-
 /**
- * While olozzo sells only its own catalogue, other stores take no orders: payments land in olozzo's own
- * Stripe/Mollie account, which may only collect money for goods olozzo sells. Without a house store
- * (demo data only) every published store sells, matching how the shop lists products.
+ * Every published store sells, matching how the shop lists products: anything a shopper can see on
+ * the main site they can also buy. Payments all land in olozzo's own Stripe/Mollie account, so the
+ * goods on sale must be ones olozzo is entitled to collect money for — that is a question of which
+ * stores are published, not of which store a product happens to sit in.
  */
 export async function storeAcceptsOrders(store: { slug: string; published: boolean }): Promise<boolean> {
-  if (!store.published) return false;
-  if (OPEN_STORE_ENABLED || store.slug === HOUSE_STORE_SLUG) return true;
-  return !(await getHouseStore());
+  return store.published;
 }
 
+/**
+ * The shop lists every published store's products, whichever store they were imported into, so the
+ * main site is the single shop window over the whole catalogue. It used to narrow to the house
+ * store whenever a published one existed, which silently hid everything imported anywhere else.
+ */
 async function listingScope(): Promise<Prisma.StoreProductWhereInput> {
-  const house = await getHouseStore();
-  return { active: true, store: house ? { id: house.id } : { published: true } };
+  return { active: true, store: { published: true } };
+}
+
+/**
+ * What a storefront page at /s/<slug> lists. The house store is the shop itself, so it shows the
+ * whole catalogue, exactly like the main site; a merchant storefront shows only its own products.
+ * Callers must de-duplicate by productId — see dedupeByProduct — because several stores can list
+ * the same product.
+ */
+export function storefrontListingWhere(store: { id: string; slug: string }): Prisma.StoreProductWhereInput {
+  return {
+    ...(store.slug === HOUSE_STORE_SLUG ? { store: { published: true } } : { storeId: store.id }),
+    active: true,
+    product: { active: true, supplier: { status: "APPROVED" } },
+  };
+}
+
+/** One listing per product, keeping the first of each — the order the caller asked for is preserved. */
+export function dedupeByProduct<T extends { productId: string }>(rows: T[]): T[] {
+  const seen = new Set<string>();
+  return rows.filter((r) => (seen.has(r.productId) ? false : (seen.add(r.productId), true)));
 }
 
 // ── Category tree ───────────────────────────────────────────

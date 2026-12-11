@@ -1,6 +1,8 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
-import { bbGet } from "./client";
+import { pickNextTaxonomy, type PulledTaxonomy, taxonomyRefreshDays } from "./catalog-schedule";
+import { chunked, WRITE_BATCH } from "./chunk";
+import { bbGet, bigBuyConfigured } from "./client";
 import { logBigBuy } from "./log";
 import { db } from "@/lib/db";
 
@@ -93,27 +95,36 @@ export type BbMerged = {
  * Returns how many items were written. Text + images are language-specific (DEFAULT_LANG).
  */
 export async function syncBigBuyTaxonomy(parentTaxonomy: number): Promise<{ taxonomy: number; items: number }> {
-  const [products, info, images, variations, stock, variationStock] = await Promise.all([
-    bbGet<BbProduct[]>("/rest/catalog/products.json", { parentTaxonomy }),
-    bbGet<BbInfo[]>("/rest/catalog/productsinformation.json", { isoCode: DEFAULT_LANG, parentTaxonomy }),
-    bbGet<BbImageRow[]>("/rest/catalog/productsimages.json", { parentTaxonomy }),
-    bbGet<BbVariation[]>("/rest/catalog/productsvariations.json", { parentTaxonomy }),
-    bbGet<BbStockRow[]>("/rest/catalog/productsstockbyhandlingdays.json", { parentTaxonomy }),
-    bbGet<BbStockRow[]>("/rest/catalog/productsvariationsstockbyhandlingdays.json", { parentTaxonomy }).catch(() => [] as BbStockRow[]),
-  ]);
+  // Fetched one at a time, each dump reduced to its lookup map and then dropped.
+  //
+  // These six calls used to run through Promise.all, which held all six whole-taxonomy
+  // arrays in memory at once — the largest single memory cost in the app, and the reason a
+  // big taxonomy could exhaust the process. They were never actually concurrent anyway:
+  // bbGet wraps every call in the shared BigBuy throttle, so they were already serialised
+  // in time. Taking them one at a time costs nothing and lets each array be garbage
+  // collected as soon as its map is built.
+  const products = (await bbGet<BbProduct[]>("/rest/catalog/products.json", { parentTaxonomy })) ?? [];
 
-  const infoById = new Map((info ?? []).map((r) => [r.id, r]));
-  const imagesById = new Map((images ?? []).map((r) => [r.id, r]));
-  const stockById = new Map((stock ?? []).map((r) => [r.id, r]));
-  const variationStockById = new Map((variationStock ?? []).map((r) => [r.id, r]));
+  const infoById = await fetchMap<BbInfo>("/rest/catalog/productsinformation.json", { isoCode: DEFAULT_LANG, parentTaxonomy });
+  const imagesById = await fetchMap<BbImageRow>("/rest/catalog/productsimages.json", { parentTaxonomy });
+  const stockById = await fetchMap<BbStockRow>("/rest/catalog/productsstockbyhandlingdays.json", { parentTaxonomy });
 
   const variationsByProduct = new Map<number, BbVariation[]>();
-  for (const v of variations ?? []) {
-    variationsByProduct.set(v.product, [...(variationsByProduct.get(v.product) ?? []), v]);
+  {
+    const variations = (await bbGet<BbVariation[]>("/rest/catalog/productsvariations.json", { parentTaxonomy })) ?? [];
+    for (const v of variations) {
+      variationsByProduct.set(v.product, [...(variationsByProduct.get(v.product) ?? []), v]);
+    }
   }
 
-  let count = 0;
-  for (const p of products ?? []) {
+  const variationStockById = await fetchMap<BbStockRow>("/rest/catalog/productsvariationsstockbyhandlingdays.json", {
+    parentTaxonomy,
+  }).catch(() => new Map<number, BbStockRow>());
+
+  // Build every row first, then write them in batches: one database round trip per product
+  // made a large taxonomy thousands of sequential queries. See ./chunk.
+  const rows: { bbId: number; fields: Prisma.BigBuyCatalogItemUncheckedCreateInput }[] = [];
+  for (const p of products) {
     const text = infoById.get(p.id);
     const imgRow = imagesById.get(p.id);
     const imgs = (imgRow?.images ?? [])
@@ -146,9 +157,9 @@ export async function syncBigBuyTaxonomy(parentTaxonomy: number): Promise<{ taxo
       variations: mergedVariations,
     };
 
-    await db.bigBuyCatalogItem.upsert({
-      where: { bbId: p.id },
-      create: {
+    rows.push({
+      bbId: p.id,
+      fields: {
         bbId: p.id,
         bbSku: p.sku,
         name: merged.name,
@@ -166,29 +177,37 @@ export async function syncBigBuyTaxonomy(parentTaxonomy: number): Promise<{ taxo
         raw: merged as unknown as Prisma.InputJsonValue,
         lastSeenAt: new Date(),
       },
-      update: {
-        bbSku: p.sku,
-        name: merged.name,
-        description: merged.description,
-        costCents: Number.isFinite(costCents) ? costCents : 0,
-        taxRate: p.taxRate ?? 0,
-        image: imgs[0] ?? null,
-        images: JSON.stringify(imgs),
-        parentTaxonomy,
-        stock: stockTotal,
-        weightGrams: baseWeight,
-        active: isActive(p.active),
-        condition: p.condition ?? "NEW",
-        hasVariations: mergedVariations.length > 0,
-        raw: merged as unknown as Prisma.InputJsonValue,
-        lastSeenAt: new Date(),
-      },
     });
-    count++;
+  }
+
+  // One round trip per batch instead of one per product. Prisma has no bulk upsert, but it
+  // pipelines an array of operations into a single transaction, which is the win here.
+  let count = 0;
+  for (const batch of chunked(rows, WRITE_BATCH)) {
+    await db.$transaction(
+      batch.map((r) =>
+        db.bigBuyCatalogItem.upsert({
+          where: { bbId: r.bbId },
+          create: r.fields,
+          // bbId is the key; everything else is refreshed from BigBuy.
+          update: { ...r.fields, bbId: undefined },
+        }),
+      ),
+    );
+    count += batch.length;
   }
 
   await logBigBuy("catalog-sync", "INFO", `Taxonomy ${parentTaxonomy}: cached ${count} products`, { refId: String(parentTaxonomy) });
   return { taxonomy: parentTaxonomy, items: count };
+}
+
+/** Fetch one companion dump and reduce it to an id→row map, so the array can be released. */
+async function fetchMap<T extends { id: number }>(
+  path: string,
+  params: Record<string, string | number | boolean | undefined>,
+): Promise<Map<number, T>> {
+  const rows = (await bbGet<T[]>(path, params)) ?? [];
+  return new Map(rows.map((r) => [r.id, r]));
 }
 
 function isCover(v: boolean | string | undefined): boolean {
@@ -197,6 +216,71 @@ function isCover(v: boolean | string | undefined): boolean {
 function isActive(v: number | boolean | undefined): boolean {
   return v === 1 || v === true;
 }
+
+// ── filling the snapshot without the admin ───────────────────────────────────
+//
+// BigBuy has no keyword search, so the snapshot above is what the admin actually browses.
+// Until now nothing filled it on its own: syncBigBuyCatalog refreshes only the taxonomies
+// that already contain IMPORTED products, so a taxonomy nobody had pulled by hand stayed
+// invisible for ever. These two fill it — the cron in the background, the browse page on
+// demand — mirroring what /api/cron/eprolo and the EPROLO browse page do.
+
+/** Which taxonomies the snapshot already holds, and how fresh each one is. */
+async function pulledTaxonomies(): Promise<PulledTaxonomy[]> {
+  const rows = await db.bigBuyCatalogItem.groupBy({
+    by: ["parentTaxonomy"],
+    where: { parentTaxonomy: { not: null } },
+    _max: { lastSeenAt: true },
+  });
+  return rows
+    .filter((r) => r.parentTaxonomy != null && r._max.lastSeenAt != null)
+    .map((r) => ({ taxonomy: r.parentTaxonomy!, lastSeenAt: r._max.lastSeenAt! }));
+}
+
+export type BbCrawlResult = { skipped: string } | { error: string } | { taxonomy: number; items: number };
+
+/**
+ * Pull ONE taxonomy that the snapshot is missing, for /api/cron/bigbuy.
+ *
+ * One per tick on purpose: a taxonomy is six API calls and can be thousands of products,
+ * so this is the largest unit that stays polite to BigBuy's rate limit and keeps a tick
+ * short. On a 20-minute schedule the whole catalogue is still covered in a few hours.
+ *
+ * Never throws — the catalogue is the least urgent job in that cron, and it must not be
+ * able to take order push and tracking down with it.
+ */
+export async function crawlBigBuyCatalogForCron(): Promise<BbCrawlResult> {
+  try {
+    const [taxonomies, pulled] = await Promise.all([bbTaxonomies({ firstLevel: true }), pulledTaxonomies()]);
+    const plan = pickNextTaxonomy(taxonomies, pulled, {
+      now: new Date(),
+      refreshDays: taxonomyRefreshDays(process.env.BIGBUY_CATALOG_REFRESH_DAYS),
+    });
+    if (plan.pull == null) return { skipped: plan.reason };
+
+    const res = await syncBigBuyTaxonomy(plan.pull);
+    await logBigBuy("catalog-sync", "INFO", `Cached ${res.items} products from taxonomy ${res.taxonomy}`, {
+      refId: String(res.taxonomy),
+    });
+    return res;
+  } catch (err) {
+    const error = err instanceof Error ? err.message : "catalogue crawl failed";
+    await logBigBuy("catalog-sync", "ERROR", `Automatic catalogue crawl failed: ${error}`);
+    return { error };
+  }
+}
+
+// REMOVED: topUpBigBuyCatalog(), which filled an empty snapshot from inside the browse
+// page's own render. Unlike EPROLO's top-up — which buys a bounded three pages of twenty
+// products — BigBuy's smallest unit of work is a WHOLE first-level taxonomy: six large API
+// calls and potentially thousands of products. Doing that while an admin waits on a page
+// load is a multi-minute render and a likely request timeout, and it fired on exactly the
+// deployment least able to absorb it (a fresh one, with nothing cached).
+//
+// The snapshot is filled by crawlBigBuyCatalogForCron() above, in the background. For a
+// server with no scheduler, /admin/bigbuy/browse offers the same pull as an explicit
+// button (pullFirstBigBuyTaxonomyAction), where the admin knows what they asked for and a
+// failure becomes a message rather than a 500.
 
 // ── admin browse (reads the snapshot, not the API) ─────────────────────────────
 

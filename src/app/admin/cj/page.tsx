@@ -1,12 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { PackageSearch, PlugZap } from "lucide-react";
+import { PackageSearch, PlugZap, RefreshCw } from "lucide-react";
+import { CronStatus } from "@/components/admin/CronStatus";
 import { SubmitButton } from "@/components/client";
 import { Badge, Card, CardHeader, EmptyState, Flash, PageHeader, StatusBadge } from "@/components/ui";
 import { cjStatus } from "@/lib/cj/client";
 import { db } from "@/lib/db";
 import { formatDateTime } from "@/lib/utils";
-import { testCjConnection } from "./actions";
+import { syncCjNowAction, testCjConnection } from "./actions";
 
 export const metadata: Metadata = { title: "CJdropshipping · Admin" };
 
@@ -22,6 +23,12 @@ export default async function AdminCj({ searchParams }: { searchParams: Promise<
     select: { id: true, title: true },
   });
   const titleOf = new Map(products.map((p) => [p.id, p.title]));
+  // Freshest successful refresh across imported products, so the panel can say when stock
+  // and cost were last checked rather than leaving the admin guessing.
+  const lastSyncedAt = imported.reduce<Date | null>(
+    (latest, row) => (row.lastSyncedAt && (!latest || row.lastSyncedAt > latest) ? row.lastSyncedAt : latest),
+    null,
+  );
 
   return (
     <>
@@ -30,6 +37,8 @@ export default async function AdminCj({ searchParams }: { searchParams: Promise<
         description="Connect your CJ account, then browse and import products. CJ products are fulfilled automatically after payment — Stripe checkout is unaffected."
       />
       <Flash {...flash} />
+
+      <CronStatus supplier="cj" path="/api/cron/cj" />
 
       <div className="grid gap-6 lg:grid-cols-3">
         <Card className="p-6 lg:col-span-1">
@@ -68,6 +77,17 @@ export default async function AdminCj({ searchParams }: { searchParams: Promise<
           <Link href="/admin/cj/browse" className="btn btn-secondary mt-2 flex w-full items-center justify-center gap-2">
             <PackageSearch size={16} /> Browse CJ products
           </Link>
+          <hr className="my-4 border-ink-100" />
+          <form action={syncCjNowAction}>
+            <SubmitButton className="btn btn-secondary inline-flex w-full items-center justify-center gap-2" pendingText="Syncing…">
+              <RefreshCw size={15} /> Sync imported products now
+            </SubmitButton>
+          </form>
+          <p className="mt-2 text-xs text-ink-400">
+            Refreshes cost &amp; stock for imported products and hides any CJ has stopped selling; never changes your
+            selling prices. This also runs on its own in the background.
+            {lastSyncedAt ? ` Last refreshed ${formatDateTime(lastSyncedAt)}.` : " Not refreshed yet."}
+          </p>
         </Card>
 
         <Card className="lg:col-span-2">
