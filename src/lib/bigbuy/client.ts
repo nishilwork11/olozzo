@@ -46,6 +46,14 @@ export class BigBuyError extends Error {
 // minimum gap. Tune BIGBUY_MIN_GAP_MS once the real limit is confirmed.
 let chain: Promise<unknown> = Promise.resolve();
 let lastAt = 0;
+// Hard ceiling on one BigBuy request. Node's fetch has no default timeout, and every call
+// is serialised through the throttle chain, so one stalled request would block all later
+// BigBuy calls for the life of the process.
+function timeoutMs(): number {
+  const raw = Number(process.env.BIGBUY_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 20_000;
+}
+
 function minGapMs(): number {
   const raw = Number(process.env.BIGBUY_MIN_GAP_MS);
   return Number.isFinite(raw) && raw >= 0 ? raw : 600;
@@ -78,6 +86,7 @@ async function rawFetch<T>(path: string, init: RequestInit): Promise<T> {
     res = await throttle(() =>
       fetch(url, {
         ...init,
+        signal: AbortSignal.timeout(timeoutMs()),
         headers: { "Content-Type": "application/json", Accept: "application/json", ...authHeader(), ...(init.headers ?? {}) },
         cache: "no-store",
       }),

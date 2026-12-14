@@ -10,8 +10,24 @@ import { db } from "@/lib/db";
 // and marks products that CJ has removed, but never rewrites the retail price — merchants
 // own retail. Matches the BigBuy and EPROLO sync policy.
 
-export async function syncCjCatalog(limit = 25): Promise<{ checked: number; updated: number; removed: number }> {
-  // Oldest-synced first so every product is refreshed in turn.
+// A tick's time budget. Each product costs one cjDetail call plus ONE call per variant, and
+// every CJ call is spaced MIN_GAP_MS apart — so a catalogue of 15 products with ~10 variants
+// each needs ~190s of throttle alone. A fixed page size therefore grows without bound as the
+// catalogue grows, and the caller's HTTP timeout eventually kills the job mid-run, every run.
+// Stopping on a deadline instead keeps every tick short; because rows are taken oldest-synced
+// first, the next tick resumes exactly where this one stopped and the whole catalogue is still
+// covered, just across several ticks.
+function budgetMs(): number {
+  const raw = Number(process.env.CJ_SYNC_BUDGET_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 100_000;
+}
+
+export async function syncCjCatalog(
+  limit = 25,
+  deadlineMs = budgetMs(),
+): Promise<{ checked: number; updated: number; removed: number; stoppedEarly: boolean }> {
+  const stopAt = Date.now() + deadlineMs;
+  // Oldest-synced first so every product is refreshed in turn — and so an early stop resumes.
   const rows = await db.cjProduct.findMany({
     where: { syncStatus: { not: "REMOVED" } },
     orderBy: { lastSyncedAt: "asc" },
@@ -20,7 +36,16 @@ export async function syncCjCatalog(limit = 25): Promise<{ checked: number; upda
 
   let updated = 0;
   let removed = 0;
+  let checked = 0;
+  let stoppedEarly = false;
   for (const row of rows) {
+    // Check BEFORE starting a product, never mid-product: a half-synced product would
+    // have its lastSyncedAt bumped and drop to the back of the queue with stale stock.
+    if (Date.now() >= stopAt) {
+      stoppedEarly = true;
+      break;
+    }
+    checked++;
     try {
       const detail = await cjDetail(row.cjPid);
       const priceMatch = String(detail.sellPrice ?? "").match(/\d+(\.\d+)?/);
@@ -72,5 +97,12 @@ export async function syncCjCatalog(limit = 25): Promise<{ checked: number; upda
       }
     }
   }
-  return { checked: rows.length, updated, removed };
+  if (stoppedEarly) {
+    await logCj(
+      "catalog-sync",
+      "INFO",
+      `Time budget reached after ${checked}/${rows.length} products; the rest resume next tick`,
+    );
+  }
+  return { checked, updated, removed, stoppedEarly };
 }

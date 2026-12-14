@@ -31,6 +31,12 @@ let chain: Promise<unknown> = Promise.resolve();
 let lastAt = 0;
 const MIN_GAP_MS = 1100;
 
+// Hard ceiling on one CJ request. Node's fetch has NO default timeout, so a connection CJ
+// accepts but never answers hangs for ever — and because every call is serialised through
+// the throttle chain below, that single stalled request would block every later CJ call for
+// the life of the process. Mirrors EPROLO_TIMEOUT_MS.
+const TIMEOUT_MS = Number(process.env.CJ_TIMEOUT_MS) > 0 ? Number(process.env.CJ_TIMEOUT_MS) : 20_000;
+
 function throttle<T>(fn: () => Promise<T>): Promise<T> {
   const run = chain.then(async () => {
     const wait = MIN_GAP_MS - (Date.now() - lastAt);
@@ -53,6 +59,7 @@ async function rawFetch<T>(path: string, init: RequestInit): Promise<T> {
     res = await throttle(() =>
       fetch(`${BASE}${path}`, {
         ...init,
+        signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: { "Content-Type": "application/json", ...(init.headers ?? {}) },
         cache: "no-store",
       }),
@@ -60,6 +67,9 @@ async function rawFetch<T>(path: string, init: RequestInit): Promise<T> {
   } catch (err) {
     // Node's fetch reports every network fault as the bare string "fetch failed", which tells
     // an admin nothing and looks identical to a rejected key. Name the host and the cause.
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new CjError(`CJdropshipping did not answer within ${TIMEOUT_MS} ms (${hostOf(BASE)}${path}).`, 0);
+    }
     throw new CjError(`Could not reach CJdropshipping at ${hostOf(BASE)} (${causeOf(err)}).`, 0);
   }
   let body: CjEnvelope<T>;
